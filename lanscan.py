@@ -9,6 +9,7 @@ Uso:
 Use SOMENTE em rede sua ou com autorização por escrito.
 """
 import concurrent.futures as cf
+import csv
 import datetime as dt
 import ipaddress
 import json
@@ -21,6 +22,8 @@ import subprocess
 import sys
 import xml.etree.ElementTree as ET
 
+import acoes
+
 from rich import box
 from rich.console import Console, Group
 from rich.panel import Panel
@@ -30,25 +33,42 @@ from rich.text import Text
 con = Console(record=True)
 WIN = "/mnt/c/Windows/System32/"
 RED = "#d6281e"
+SECO = False          # --dry-run: mostra o comando e não executa
+NATIVO = not os.path.exists(WIN) and "microsoft" not in (
+    open("/proc/version").read().lower() if os.path.exists("/proc/version") else "")
+# WSL mirrored não deixa pacote cru voltar: lá o nmap fica em -sT, sem -O.
+BASE_SCAN = ["-sS"] if NATIVO else ["-sT"]
+CHAVE_RC = 0          # código de saída do último run(), para quem quiser checar
 
 # ---------------------------------------------------------------- utilidades
 
 def run(cmd, timeout=60, show=True, enc="utf-8"):
-    """Roda e devolve a saída. Mostra o comando (pra estudar)."""
+    """Roda e devolve a saída. Mostra o comando (pra estudar). Guarda o código em CHAVE_RC."""
+    global CHAVE_RC
     if show:
         con.print(f"[dim]$ {' '.join(cmd)}[/dim]")
+        if SECO:
+            return "[dry-run]"
     try:
         r = subprocess.run(cmd, capture_output=True, timeout=timeout, stdin=subprocess.DEVNULL)
-        return r.stdout.decode(enc, "replace") + r.stderr.decode(enc, "replace")
+        CHAVE_RC = r.returncode
+        out = r.stdout.decode(enc, "replace") + r.stderr.decode(enc, "replace")
+        if show and r.returncode:
+            out += f"\n(código de saída {r.returncode})"
+        return out
     except subprocess.TimeoutExpired:
+        CHAVE_RC = -1
         return "(tempo esgotado)"
     except FileNotFoundError:
-        return f"(comando não encontrado: {cmd[0]})"
+        CHAVE_RC = 127
+        return f"(comando não encontrado: {cmd[0]} — instale o pacote e tente de novo)"
 
 
 def live(cmd):
     """Roda ligado no terminal (ping, traceroute, nc). Ctrl+C volta pro menu."""
     con.print(f"[dim]$ {' '.join(cmd)}[/dim]  [dim](Ctrl+C pra voltar)[/dim]")
+    if SECO:
+        return
     try:
         subprocess.call(cmd)
     except KeyboardInterrupt:
@@ -94,6 +114,210 @@ def save_report(nome):
     os.chown(d, uid, gid)
     os.chown(f, uid, gid)
     con.print(f"✅ Relatório salvo: [bold]{f}[/bold]")
+
+
+def exportar(devs, fmt="json"):
+    """Salva a varredura em ~/lanscan/dados (JSON ou CSV) e devolve o caminho."""
+    h, uid, gid = home_dir()
+    d = os.path.join(h, "lanscan", "dados")
+    os.makedirs(d, exist_ok=True)
+    os.chown(d, uid, gid)
+    carimbo = f"{dt.datetime.now():%Y%m%d-%H%M%S}"
+    if fmt == "csv":
+        f = os.path.join(d, f"{carimbo}-varredura.csv")
+        with open(f, "w", newline="") as fh:
+            w = csv.writer(fh)
+            w.writerow(["ip", "mac", "fabricante", "tipo", "nome", "risco", "portas"])
+            for x in devs:
+                w.writerow([x["ip"], x["mac"], x["vendor"], x.get("tipo", ""), x.get("nome", ""),
+                            acoes.RISCO_NOME[acoes.avaliar_portas(x.get("portas") or [])],
+                            ";".join(f"{p['porta']}/{p['proto']} {p['servico']}" for p in (x.get("portas") or []))])
+    else:
+        f = os.path.join(d, f"{carimbo}-varredura.json")
+        with open(f, "w") as fh:
+            json.dump(dict(data=carimbo, aparelhos=[
+                dict(ip=x["ip"], mac=x["mac"], fabricante=x["vendor"], tipo=x.get("tipo", ""),
+                     nome=x.get("nome", ""), risco=acoes.avaliar_portas(x.get("portas") or []),
+                     portas=x.get("portas") or [], cves=x.get("vulns") or [])
+                for x in devs]), fh, indent=1, ensure_ascii=False)
+    os.chown(f, uid, gid)
+    return f
+
+
+def instantaneo(devs):
+    """Guarda um retrato da varredura para comparação posterior."""
+    h, _, _ = home_dir()
+    d = os.path.join(h, "lanscan", "dados")
+    os.makedirs(d, exist_ok=True)
+    f = os.path.join(d, f"{dt.datetime.now():%Y%m%d-%H%M%S}-instantaneo.json")
+    with open(f, "w") as fh:
+        json.dump({x["ip"]: sorted(p["porta"] for p in (x.get("portas") or [])) for x in devs}, fh)
+    return f
+
+
+def comparar(devs):
+    """Compara com o instantâneo mais recente e devolve as linhas de diferença."""
+    h, _, _ = home_dir()
+    d = os.path.join(h, "lanscan", "dados")
+    try:
+        antigos = sorted(x for x in os.listdir(d) if x.endswith("-instantaneo.json"))
+    except OSError:
+        return ["Nenhum instantâneo salvo ainda (tecla k salva um)."]
+    if not antigos:
+        return ["Nenhum instantâneo salvo ainda (tecla k salva um)."]
+    velho = json.load(open(os.path.join(d, antigos[-1])))
+    atual = {x["ip"]: {p["porta"] for p in (x.get("portas") or [])} for x in devs}
+    linhas = [f"(comparando com {antigos[-1]})"]
+    for ip in sorted(set(atual) - set(velho), key=ipaddress.ip_address):
+        linhas.append(f"[green]+ novo aparelho: {ip}[/green]")
+    for ip in sorted(set(velho) - set(atual), key=ipaddress.ip_address):
+        linhas.append(f"[red]- sumiu: {ip}[/red]")
+    for ip in sorted(set(atual) & set(velho), key=ipaddress.ip_address):
+        abriu = atual[ip] - set(velho[ip])
+        fechou = set(velho[ip]) - atual[ip]
+        if abriu:
+            linhas.append(f"[yellow]! {ip} abriu: {', '.join(map(str, sorted(abriu)))}[/yellow]")
+        if fechou:
+            linhas.append(f"[dim]  {ip} fechou: {', '.join(map(str, sorted(fechou)))}[/dim]")
+    if atual == velho:
+        linhas.append("Nada mudou desde o último instantâneo.")
+    return linhas
+
+
+DEPENDENCIAS = {
+    "arp-scan": "arp-scan", "nmap": "nmap", "whatweb": "whatweb", "nbtscan": "nbtscan",
+    "dig": "dnsutils", "nc": "netcat-traditional", "nikto": "nikto", "traceroute": "traceroute",
+    "hping3": "hping3", "hydra": "hydra", "snmpwalk": "snmp", "redis-cli": "redis-tools",
+    "mongo": "mongodb-clients", "showmount": "nfs-common", "ldapsearch": "ldap-utils",
+    "smbclient": "smbclient", "upnpc": "miniupnpc", "adb": "adb", "mosquitto_sub": "mosquitto-clients",
+    "firefox-esr": None,
+}
+
+
+def dependencias_faltando():
+    return [p for p, pkg in DEPENDENCIAS.items() if pkg and not shutil.which(p)]
+
+
+def checar_dependencias():
+    faltam = dependencias_faltando()
+    if faltam:
+        con.print(f"⚠️  Ferramentas ausentes: [bold]{', '.join(faltam)}[/bold]")
+        con.print(f"   Instale com: [bold]sudo apt install -y "
+                  f"{' '.join(DEPENDENCIAS[p] for p in faltam)}[/bold]")
+    return faltam
+
+# ---------------------------------------------------------------- escopo
+
+
+def rede_excluida(ip, redes):
+    """True se o IP cai em alguma faixa de ~/.lanscan-excluir (uma por linha)."""
+    for r in redes:
+        try:
+            if ipaddress.ip_address(ip) in ipaddress.ip_network(r, strict=False):
+                return True
+        except ValueError:
+            continue
+    return False
+
+
+def excluidos():
+    h, _, _ = home_dir()
+    try:
+        with open(os.path.join(h, ".lanscan-excluir")) as fh:
+            return [l.split("#")[0].strip() for l in fh if l.split("#")[0].strip()]
+    except OSError:
+        return []
+
+
+def alvos(devs):
+    """Aparelhos que entram nas ações (fora você e as faixas excluídas)."""
+    ex = excluidos()
+    return [d for d in devs if not d.get("eu") and not rede_excluida(d["ip"], ex)]
+
+
+def previa(lista, risco=None):
+    con.print(f"Alvos: [bold]{len(lista)}[/bold] aparelho(s)" + (" — excluídos ficam de fora" if excluidos() else ""))
+
+
+def listar_autorizadas():
+    h, _, _ = home_dir()
+    f = os.path.join(h, ".lanscan-redes")
+    try:
+        linhas = [l.rstrip("\n") for l in open(f) if l.strip()]
+    except OSError:
+        linhas = []
+    if not linhas:
+        con.print("Nenhuma rede autorizada registrada.")
+        return
+    for i, l in enumerate(linhas, 1):
+        con.print(f"  [bold]{i}[/bold]  {l}")
+
+
+def remover_autorizada(n):
+    h, uid, gid = home_dir()
+    f = os.path.join(h, ".lanscan-redes")
+    try:
+        linhas = [l for l in open(f) if l.strip()]
+    except OSError:
+        return
+    if not 1 <= n <= len(linhas):
+        return
+    restantes = linhas[:n - 1] + linhas[n:]
+    with open(f, "w") as fh:
+        fh.writelines(restantes)
+    os.chown(f, uid, gid)
+    con.print("Rede esquecida. Na próxima vez ela perguntará de novo.")
+
+# ---------------------------------------------------------------- ações indexadas
+
+
+def confirmar(a):
+    """Confirmação por risco. Devolve True se pode executar."""
+    r = a["risco"]
+    if r == 1:
+        return True
+    if r == 3:
+        con.print(f"[bold red]⚠ {a['rotulo']}[/bold red] — barulhento: {a.get('nota', '')}")
+        return ask("Confirmar mesmo assim? \\[s/N]") == "s"
+    return ask(f"{a['rotulo']} — ativo. Confirma? \\[s/N]") == "s"
+
+
+def executar(a, ip, porta=None, ctx=None):
+    """Roda uma ação do catálogo (respeitando risco e --dry-run)."""
+    ctx = ctx or {}
+    ctx.setdefault("listas", os.path.join(acoes.app_dir(), "listas"))
+    if "porta" not in ctx and porta:
+        ctx["porta"] = porta
+    falta = [p for p in a["pacotes"] if not shutil.which(p)]
+    if falta:
+        con.print(f"Falta instalar: [bold]{' '.join(falta)}[/bold] "
+                  f"(sudo apt install -y {' '.join(DEPENDENCIAS.get(p, p) for p in falta)})")
+        return
+    if not confirmar(a):
+        return
+    cmd = a["cmd"](ip, porta, ctx) if porta else a["cmd"](ip, ctx)
+    con.print(Panel("\n".join(cmd) if len(cmd) > 1 or " " in cmd[0] else " ".join(cmd),
+                    title=f"{a['rotulo']} ({acoes.risco_de(a)})", border_style=acoes.RISCO_COR[a["risco"]]))
+    if a["id"].startswith("hp-flood") or a["id"] in ("nikto", "vuln") or a["id"].startswith("hp-"):
+        live(cmd)
+    else:
+        con.print(run(cmd, 300))
+
+
+def menu_acoes(itens, ip, porta=None):
+    """Lista numerada de ações; devolve a escolhida ou None."""
+    if not itens:
+        con.print("Nenhuma ação indexada para este alvo.")
+        return None
+    leg = "  ".join(f"[{acoes.RISCO_COR[r]}]{acoes.RISCO_NOME[r]}[/]" for r in (1, 2, 3))
+    con.print(f"[dim]legenda de risco: {leg}[/dim]")
+    for i, a in enumerate(itens, 1):
+        con.print(f"  [bold]{i:>2}[/bold]  [{acoes.RISCO_COR[a['risco']]}]{a['rotulo']}[/]"
+                  f"  [dim]({acoes.risco_de(a)})[/dim]")
+    c = ask("ação (Enter cancela)")
+    if not c.isdigit() or not 1 <= int(c) <= len(itens):
+        return None
+    return itens[int(c) - 1]
 
 # ---------------------------------------------------------------- rede local
 
@@ -365,7 +589,9 @@ def descobrir(n):
         if m and m.group(1) not in devs:
             devs[m.group(1)] = dict(ip=m.group(1), mac=m.group(2), vendor="")
     devs[n["ip"]] = dict(ip=n["ip"], mac=n["mac"], vendor="", eu=True)
+    ex = excluidos()
     for d in devs.values():
+        d["excluido"] = rede_excluida(d["ip"], ex)
         if not d["vendor"] or "Unknown" in d["vendor"]:
             d["vendor"] = mac_vendor(d["mac"])
     ips = list(devs)
@@ -392,7 +618,7 @@ def descobrir(n):
 def tabela(devs, n):
     """Monta a tabela de aparelhos da versão simples e do relatório salvo."""
     t = Table(box=box.SIMPLE_HEAVY, header_style=f"bold {RED}")
-    for c in ("#", "IP", "MAC", "Fabricante", "Tipo", "Nome", "Portas abertas"):
+    for c in ("#", "Risco", "IP", "MAC", "Fabricante", "Tipo", "Nome", "Portas abertas", "CVE"):
         t.add_column(c)
     for i, d in enumerate(devs, 1):
         tag = ""
@@ -400,9 +626,16 @@ def tabela(devs, n):
             tag = " [cyan](você)[/cyan]"
         elif d["ip"] == n["gw"]:
             tag = " [yellow](gateway)[/yellow]"
+        if d.get("excluido"):
+            tag += " [dim](fora do escopo)[/dim]"
         portas = "—" if d["portas"] is None else (
             ", ".join(str(p["porta"]) for p in d["portas"][:8]) or "nenhuma")
-        t.add_row(str(i), d["ip"] + tag, d["mac"], d["vendor"][:30], d.get("tipo", ""), d["nome"][:28], portas)
+        risco = acoes.avaliar_portas(d["portas"] or [])
+        marca = "★ " if d.get("marcado") else ""
+        cves = len(d.get("vulns") or [])
+        t.add_row(str(i), f"[{acoes.RISCO_COR[risco]}]{acoes.RISCO_NOME[risco]}[/]",
+                  marca + d["ip"] + tag, d["mac"], d["vendor"][:30], d.get("tipo", ""),
+                  d["nome"][:28], portas, str(cves) if cves else "")
     return t
 
 # ---------------------------------------------------------------- portas
@@ -445,7 +678,7 @@ def parse_portas(root, ip):
 
 def scan_portas(d, todas=False):
     """Procura portas abertas em um aparelho (as 1000 mais comuns ou todas) e guarda em d["portas"]."""
-    args = ["-sT", "-sV", "--version-light", "--open", "-T4", "-n", "-Pn"]
+    args = [*BASE_SCAN, "-sV", "--version-light", "--open", "-T4", "-n", "-Pn"]
     args += ["-p-"] if todas else ["--top-ports", "1000"]
     root = nmap_xml(args + [d["ip"]], f"Procurando portas abertas em {d['ip']}"
                     + (" (todas as 65535 — demora)" if todas else " (top 1000)") + "...")
@@ -454,12 +687,14 @@ def scan_portas(d, todas=False):
 
 def scan_todos(devs):
     """As 100 portas mais comuns em todos os aparelhos, em uma única execução do nmap."""
-    ips = [d["ip"] for d in devs if not d.get("eu")]
-    root = nmap_xml(["-sT", "--open", "-T4", "-n", "-Pn", "--top-ports", "100", *ips],
+    devs = alvos(devs)
+    ips = [d["ip"] for d in devs]
+    if not ips:
+        return
+    root = nmap_xml([*BASE_SCAN, "--open", "-T4", "-n", "-Pn", "--top-ports", "100", *ips],
                     f"Portas top 100 em {len(ips)} aparelhos...")
     for d in devs:
-        if not d.get("eu"):
-            d["portas"] = parse_portas(root, d["ip"])
+        d["portas"] = parse_portas(root, d["ip"])
 
 
 # scripts do nmap seguros (só leitura) por serviço
@@ -510,8 +745,8 @@ DICAS = {
 
 def chave(p):
     """Normaliza o nome do serviço do nmap para escolher os scripts certos (http, https, ssh...)."""
-    s = p["servico"]
-    if p["tunnel"] == "ssl" and s.startswith("http"):
+    s = (p.get("servico") or "").lower()
+    if p.get("tunnel") == "ssl" and s.startswith("http"):
         return "https"
     if s.startswith("http") and "ssl" not in s:
         return "http"
@@ -543,13 +778,17 @@ def banner(ip, porta):
 
 
 def abrir_windows(url):
-    """Abre a URL no navegador do Windows (WSL). Fora do WSL só mostra o endereço."""
+    """Abre a URL no navegador: Windows no WSL, xdg-open no Linux nativo. Sem os dois, só mostra."""
     ex = WIN + "cmd.exe"
     if os.path.exists(ex):
         con.print(f"[dim]$ cmd.exe /c start {url}[/dim]")
         subprocess.Popen([ex, "/c", "start", "", url], cwd="/mnt/c",
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         con.print("✅ Abri no navegador do Windows.")
+    elif shutil.which("xdg-open"):
+        con.print(f"[dim]$ xdg-open {url}[/dim]")
+        subprocess.Popen(["xdg-open", url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        con.print("✅ Abri no navegador.")
     else:
         con.print(f"Abre no navegador: {url}")
 
@@ -570,7 +809,7 @@ def menu_porta(d, p):
                    ("6", "Abrir no navegador do Windows"), ("7", "Varredura web nikto (barulhenta, ~5 min)")]
         if chave(p) == "https" or porta in (443, 8443):
             op += [("8", "Certificado TLS (openssl)")]
-        op += [("9", "Conectar na mão (nc)"), ("v", "voltar")]
+        op += [("9", "Conectar na mão (nc)"), ("c", "⚔ ações indexadas desta porta"), ("v", "voltar")]
         for k, t in op:
             con.print(f"  [bold]{k}[/bold]  {t}")
         c = ask()
@@ -597,6 +836,13 @@ def menu_porta(d, p):
                            f"2>/dev/null | openssl x509 -noout -subject -issuer -dates -ext subjectAltName"], 15))
         elif c == "9":
             live(["nc", "-v", ip, str(porta)])
+        elif c == "c":
+            ctx = {"path": ""}
+            itens = acoes.do_servico(chave(p), porta)
+            a = menu_acoes(itens, ip, porta)
+            if a:
+                ctx["esq"] = esq
+                executar(a, ip, porta, ctx)
         else:
             continue
         pause()
@@ -649,8 +895,10 @@ def menu_aparelho(d, n):
         op = [("1", "Portas abertas (top 1000, rápido)"), ("2", "Portas abertas (TODAS 1–65535)"),
               ("3", "Palpite de sistema (TTL + serviços)"), ("4", "Ping (5 pacotes)"),
               ("5", "Traceroute"), ("6", "Nomes: DNS reverso + NetBIOS + mDNS"),
-              ("7", "Abrir http:// no navegador do Windows"),
+              ("7", "Abrir http:// no navegador"),
               ("8", "Vulnerabilidades conhecidas (nmap --script vuln, barulhento)"),
+              ("c", "⚔ ações indexadas neste aparelho"),
+              ("e", "Exportar este aparelho (JSON)"), ("k", "Salvar instantâneo desta rede"),
               ("s", "Salvar relatório deste aparelho"), ("v", "voltar pra lista")]
         for k, t in op:
             con.print(f"  [bold]{k}[/bold]  {t}")
@@ -682,8 +930,24 @@ def menu_aparelho(d, n):
             abrir_windows(f"http://{d['ip']}/")
         elif c == "8":
             if ask("Isso manda muitos testes pro aparelho. Confirma? \\[s/N]") == "s":
-                con.print(spin("Rodando scripts vuln...", run,
-                               ["nmap", "-sT", "-sV", "--script", "vuln", "-Pn", "-n", d["ip"]], 1200))
+                txt = spin("Rodando scripts vuln...", run,
+                           ["nmap", *BASE_SCAN, "-sV", "--script", "vuln", "-Pn", "-n", d["ip"]], 1200)
+                con.print(txt)
+                d["vulns"] = sorted(set(re.findall(r"CVE-\\d{4}-\\d+", txt)))
+                if d["vulns"]:
+                    con.print(f"[red]CVEs: {', '.join(d['vulns'])}[/red]")
+        elif c == "c":
+            itens = acoes.do_aparelho()
+            if d["portas"] and len(d["portas"]) == 1:
+                itens += [a for a in acoes.do_servico(chave(d["portas"][0]["porta"]), d["portas"][0]["porta"])
+                          if a["id"] not in ("banner", "sv", "scr")]
+            a = menu_acoes(itens, d["ip"])
+            if a:
+                executar(a, d["ip"], ctx={"porta": d["portas"][0]["porta"] if d["portas"] else 80})
+        elif c == "e":
+            con.print(f"✅ {exportar([d])}")
+        elif c == "k":
+            con.print(f"✅ instantâneo: {instantaneo([d])}")
         elif c == "s":
             save_report(d["ip"])
         else:
@@ -715,14 +979,63 @@ def rede_autorizada(n):
 
 AJUDA = """[bold]Atalhos da lista[/bold]
   1..N   abre o aparelho          a   portas (top 100) de TODOS
+  f  filtrar · o  ordenar · m  marcar · e  escopo
+  j  JSON · x  CSV · v  comparar · k  instantâneo
   r      varre a rede de novo      s   salva relatório
   i      atualiza info da rede      q   sair
-[bold]Dentro do aparelho[/bold]: 1 portas · p1/p2… abre a porta · v volta"""
+[bold]Dentro do aparelho[/bold]: 1 portas · p1/p2… abre a porta · c ações indexadas · v volta
+[bold]Antes de rodar com --dry-run:[/bold] só mostra os comandos, não executa nada."""
+
+
+def menu_escopo(devs):
+    """Gestão simples do escopo autorizado: ver e esquecer redes, ver exclusões."""
+    while True:
+        con.clear()
+        con.print(Panel("[bold]Escopo autorizado ~/.lanscan-redes[/bold]", box=box.ROUNDED))
+        listar_autorizadas()
+        con.print("\n[bold]Exclusões ~/.lanscan-excluir[/bold]")
+        ex = excluidos()
+        con.print("  " + (", ".join(ex) if ex else "(nenhuma — crie o arquivo com uma faixa por linha)"))
+        con.print(f"\nHoje ficariam fora das ações: [bold]{len([d for d in devs if d.get('excluido')])}[/bold] aparelho(s)")
+        c = ask("número da rede pra esquecer · e editar exclusões · v volta")
+        if c in ("v", "q", ""):
+            return
+        if c == "e":
+            h, uid, gid = home_dir()
+            f = os.path.join(h, ".lanscan-excluir")
+            con.print(f"Edite com: [bold]nano {f}[/bold] (CIDR ou IP, um por linha)")
+            pause()
+        elif c.isdigit():
+            remover_autorizada(int(c))
+            pause()
+
+
+def ordenar(devs, modo):
+    """Ordem da lista: risco (padrão), ip ou portas."""
+    if modo == "ip":
+        return sorted(devs, key=lambda d: ipaddress.ip_address(d["ip"]))
+    if modo == "portas":
+        return sorted(devs, key=lambda d: len(d.get("portas") or []), reverse=True)
+    return sorted(devs, key=lambda d: (acoes.avaliar_portas(d.get("portas") or []),
+                                       len(d.get("portas") or [])), reverse=True)
+
+
+def filtrar(devs, f):
+    """Filtra por ip, fabricante, nome, tipo ou serviço."""
+    if not f:
+        return devs
+    return [d for d in devs if f in d["ip"] or f in (d["vendor"] or "").lower()
+            or f in (d.get("nome") or "").lower() or f in (d.get("tipo") or "").lower()
+            or f in ", ".join(p["servico"] for p in (d.get("portas") or []))]
 
 
 def main():
     """Entrada da versão simples (lanscan --simples): lê os argumentos, pede autorização e abre a lista."""
     a = sys.argv[1:]
+    global SECO
+    if "--dry-run" in a:
+        SECO = True
+        a.remove("--dry-run")
     if a and a[0] in ("-h", "--help"):
         con.print(__doc__)
         con.print(AJUDA)
@@ -730,6 +1043,7 @@ def main():
     if os.geteuid() != 0:
         con.print("Precisa de root (arp-scan). Rode: [bold]sudo lanscan[/bold]")
         return
+    checar_dependencias()
     n = spin("Lendo a rede...", coletar_rede)
     if a and a[0] == "-i":
         con.print(painel_rede(n))
@@ -744,23 +1058,52 @@ def main():
         if alvo is None:
             alvo = dict(ip=a[0], mac="?", vendor="", nome="", portas=None)
         menu_aparelho(alvo, n)
+    filtro, modo = "", "risco"
     while True:
         con.clear()
         con.print(painel_rede(n))
-        con.print(tabela(devs, n))
-        con.print(f"[dim]{len(devs)} aparelhos · 1..{len(devs)} abre · a portas de todos · "
-                  f"r re-varrer · i info · s salvar · h ajuda · q sair[/dim]")
+        vis = filtrar(ordenar(devs, modo), filtro)
+        con.print(tabela(vis, n))
+        extra = f" · filtro: {filtro!r}" if filtro else ""
+        con.print(f"[dim]{len(vis)}/{len(devs)} aparelhos · ordem {modo}{extra}[/dim]")
+        con.print("[dim]1..N abre · a portas de todos · f filtrar · o ordenar · m marcar · "
+                  "e escopo · j exportar JSON · x exportar CSV · v comparar · k instantâneo · "
+                  "r re-varrer · i info · s salvar · h ajuda · q sair[/dim]")
         c = ask()
         if c == "q":
             break
-        if c.isdigit() and 1 <= int(c) <= len(devs):
-            menu_aparelho(devs[int(c) - 1], n)
+        if c.isdigit() and 1 <= int(c) <= len(vis):
+            menu_aparelho(vis[int(c) - 1], n)
         elif c == "r":
             devs = descobrir(n)
         elif c == "i":
             n = spin("Lendo a rede...", coletar_rede)
         elif c == "a":
+            previa(alvos(devs))
             scan_todos(devs)
+        elif c == "f":
+            filtro = ask("filtro (ip, fabricante, nome, serviço; Enter limpa)").strip()
+        elif c == "o":
+            modo = {"risco": "ip", "ip": "portas", "portas": "risco"}[modo]
+        elif c == "m":
+            c2 = ask("número pra marcar/desmarcar")
+            if c2.isdigit() and 1 <= int(c2) <= len(vis):
+                vis[int(c2) - 1]["marcado"] = not vis[int(c2) - 1].get("marcado")
+        elif c == "e":
+            menu_escopo(devs)
+        elif c == "j":
+            con.print(f"✅ {exportar(devs)}")
+            pause()
+        elif c == "x":
+            con.print(f"✅ {exportar(devs, 'csv')}")
+            pause()
+        elif c == "v":
+            for l in comparar(devs):
+                con.print(l)
+            pause()
+        elif c == "k":
+            con.print(f"✅ instantâneo: {instantaneo(devs)}")
+            pause()
         elif c == "s":
             save_report("rede")
             pause()

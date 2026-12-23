@@ -9,10 +9,12 @@ import io
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import acoes
 import lanscan as L  # backend (funções de coleta da v1)
 from rich.console import Console
 
@@ -52,8 +54,10 @@ ModalScreen {{ align: center middle; background: black 60%; }}
 # ------------------------------------------------------------------ execução
 
 def stream(app, log, cmd, timeout=900):
-    """Roda o comando e joga cada linha no log, ao vivo."""
+    """Roda o comando e joga cada linha no log, ao vivo. Em --dry-run só mostra."""
     app.call_from_thread(log.write, Text(f"$ {' '.join(cmd)}", style="dim"))
+    if L.SECO:
+        return ""
     try:
         p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                              stdin=subprocess.DEVNULL, text=True, errors="replace")
@@ -82,14 +86,17 @@ class Menu(ModalScreen):
     """Menu de ações (Ctrl+T). Devolve a chave da opção."""
     BINDINGS = [Binding("escape", "dismiss(None)", "Fechar")]
 
-    def __init__(self, titulo, opcoes):
+    def __init__(self, titulo, opcoes, texto=False):
         super().__init__()
-        self.titulo, self.opcoes = titulo, opcoes
+        self.titulo, self.opcoes, self.texto = titulo, opcoes, texto
 
     def compose(self):
         with Vertical(id="menu"):
             yield Label(self.titulo)
-            yield OptionList(*[Option(t, id=k) for k, t in self.opcoes])
+            if self.texto:
+                yield OptionList(*[Option(Text.from_markup(t), id=k) for k, t in self.opcoes])
+            else:
+                yield OptionList(*[Option(t, id=k) for k, t in self.opcoes])
 
     def on_option_list_option_selected(self, ev):
         """Fecha a janela devolvendo a opção escolhida."""
@@ -156,12 +163,16 @@ class ComLog(Screen):
 
     def suspenso(self, cmd):
         """Comando interativo (nc): solta o terminal e volta depois."""
-        with self.app.suspend():
-            print(f"$ {' '.join(cmd)}   (Ctrl+C volta pro lanscan)")
-            try:
-                subprocess.call(cmd)
-            except KeyboardInterrupt:
-                pass
+        try:
+            with self.app.suspend():
+                print(f"$ {' '.join(cmd)}   (Ctrl+C volta pro lanscan)")
+                try:
+                    subprocess.call(cmd)
+                except KeyboardInterrupt:
+                    pass
+        except Exception:  # sem TTY (testes, redirecionado): roda no log mesmo
+            self.rodar(cmd)
+            return
         self.log_w().write(Text(f"$ {' '.join(cmd)} (sessão interativa encerrada)", style="dim"))
 
     def salvar(self, nome):
@@ -176,6 +187,67 @@ class ComLog(Screen):
         os.chown(d, uid, gid)
         os.chown(f, uid, gid)
         self.notify(f"Salvo: {f}")
+
+    def devs_para_exportar(self):
+        return [self.d]
+
+    def exportar(self):
+        self.app.push_screen(Menu("Exportar", [("json", "JSON (dados completos)"), ("csv", "CSV (planilha)")]),
+                             lambda f: self._exp(f))
+
+    @work(thread=True)
+    def _exp(self, fmt):
+        self.notify(f"Exportado: {L.exportar(self.devs_para_exportar(), fmt)}", timeout=8)
+
+    # ------------------------------------------------ catálogo de ações indexadas
+
+    def catalogo(self, itens, porta=None):
+        """Abre o catálogo com cor/legenda de risco e executa o escolhido."""
+        if not itens:
+            self.notify("Nenhuma ação indexada para este alvo.")
+            return
+        op = [(a["id"], f"[{acoes.RISCO_COR[a['risco']]}]{a['rotulo']}[/] [dim]({acoes.risco_de(a)})[/] — {a['nota']}") for a in itens]
+        self.app.push_screen(Menu("⚔ Ações indexadas (verde passivo · amarelo ativo · vermelho barulhento)",
+                                  op, texto=True),
+                             lambda k: self.aplicar(next((a for a in itens if a["id"] == k), None), porta))
+
+    def aplicar(self, a, porta=None):
+        """Executa uma ação do catálogo; risco 2/3 pede confirmação."""
+        if a is None:
+            return
+        falta = [p for p in a["pacotes"] if not shutil.which(p)]
+        if falta:
+            self.notify(f"Falta instalar: {' '.join(falta)} — sudo apt install -y "
+                        + " ".join(L.DEPENDENCIAS.get(p, p) for p in falta))
+            return
+
+        def exec_():
+            ctx = {"porta": porta}
+            de_aparelho = any(x["id"] == a["id"] for x in acoes.DEV_ACOES)
+            cmd = a["cmd"](self.d["ip"], ctx) if de_aparelho else a["cmd"](self.d["ip"], porta, ctx)
+            if a["id"] == "vuln":
+                self.vuln(cmd)
+                return
+            if a["id"] in ("banner", "nc", "ping", "tr") or a["id"].startswith("hp-"):
+                self.suspenso(cmd)
+            else:
+                self.rodar(cmd, 900)
+
+        if a["risco"] >= 2:
+            aviso = a["rotulo"] + ("\n\nBARULHENTO: " + a["nota"] if a["risco"] == 3 else f"\n\n{a['nota']}")
+            self.app.push_screen(SimNao(aviso), lambda sim: exec_() if sim else None)
+        else:
+            exec_()
+
+    @work(thread=True)
+    def vuln(self, cmd):
+        """nmap --script vuln, guardando os CVEs no aparelho."""
+        txt = stream(self.app, self.log_w(), cmd, 1200)
+        achados = sorted(set(re.findall(r"CVE-\d{4}-\d+", txt)))
+        if achados:
+            self.d.setdefault("vulns", [])
+            self.d["vulns"] = sorted(set(self.d["vulns"]) | set(achados))
+            self.app.call_from_thread(self.app.notify, f"{len(achados)} CVE(s) marcados no aparelho", timeout=8)
 
 # ------------------------------------------------------------------ porta
 
@@ -212,11 +284,12 @@ class TelaPorta(ComLog):
               ("scr", f"🧩 Scripts do serviço ({L.SCRIPTS.get(L.chave(p), 'banner')})")]
         if L.eh_web(p):
             op += [("hdr", "🌐 Cabeçalhos HTTP (curl -I)"), ("ww", "🧪 Tecnologias do site (whatweb)"),
-                   ("nav", "🖥️ Abrir no navegador do Windows"),
+                   ("nav", "🖥️ Abrir no navegador"),
                    ("nik", "💥 Varredura web nikto (barulhenta, até 5 min)")]
         if self.esq == "https":
             op += [("tls", "🔐 Certificado TLS (openssl)")]
-        op += [("nc", "⌨️ Conectar na mão (nc)"), ("cmd", "✏️ Comando livre…"), ("sal", "💾 Salvar log")]
+        op += [("cat", f"⚔ Ações indexadas do serviço ({acoes.risco_de(dict(risco=1)) and 'catálogo'})"),
+               ("nc", "⌨️ Conectar na mão (nc)"), ("cmd", "✏️ Comando livre…"), ("sal", "💾 Salvar log")]
         return op
 
     def action_acoes(self):
@@ -258,6 +331,8 @@ class TelaPorta(ComLog):
         elif k == "tls":
             self.rodar(["sh", "-c", f"echo | openssl s_client -connect {ip}:{porta} -servername {ip} 2>/dev/null"
                         " | openssl x509 -noout -subject -issuer -dates -ext subjectAltName"])
+        elif k == "cat":
+            self.catalogo(acoes.do_servico(L.chave(p), p["porta"]), p["porta"])
         elif k == "nc":
             self.suspenso(["nc", "-v", ip, porta])
         elif k == "cmd":
@@ -296,7 +371,7 @@ class TelaAparelho(ComLog):
 
     def on_mount(self):
         tb = self.query_one("#portas", DataTable)
-        tb.add_columns("Porta", "Serviço", "Produto/versão", "O que é")
+        tb.add_columns("Porta", "Risco", "Serviço", "Produto/versão", "O que é")
         self.encher()
         if self.d["portas"] is None:
             self.action_portas()
@@ -307,7 +382,10 @@ class TelaAparelho(ComLog):
         tb = self.query_one("#portas", DataTable)
         tb.clear()
         for p in self.d["portas"] or []:
-            tb.add_row(f"{p['porta']}/{p['proto']}", p["servico"], p["produto"][:45],
+            r = acoes.avaliar_portas([p])
+            tb.add_row(f"{p['porta']}/{p['proto']}",
+                       Text(acoes.RISCO_NOME[r], style=acoes.RISCO_COR[r]),
+                       p["servico"], p["produto"][:45],
                        L.DICAS.get(p["porta"], ""), key=str(p["porta"]))
         if self.d["portas"] == []:
             self.log_w().write("🔒 Nenhuma porta aberta encontrada.")
@@ -323,7 +401,7 @@ class TelaAparelho(ComLog):
         log = self.log_w()
         note(self.app, log, f"⏳ Procurando portas abertas ({'todas 65535 — demora' if todas else 'top 1000'})…",
              "bold")
-        note(self.app, log, f"$ nmap -sT -sV --version-light --open -T4 -n -Pn "
+        note(self.app, log, f"$ nmap {' '.join(L.BASE_SCAN)} -sV --version-light --open -T4 -n -Pn "
                             f"{'-p-' if todas else '--top-ports 1000'} {self.d['ip']}", "dim")
         L.scan_portas(self.d, todas)
         self.app.call_from_thread(self.encher)
@@ -345,8 +423,10 @@ class TelaAparelho(ComLog):
               ("so", "🧭 Palpite de sistema (TTL + serviços)"),
               ("ping", "📶 Ping (5 pacotes)"), ("tr", "🛣️ Traceroute"),
               ("nm", "🏷️ Nomes: DNS reverso + NetBIOS"),
-              ("nav", "🖥️ Abrir http:// no navegador do Windows"),
+              ("nav", "🖥️ Abrir http:// no navegador"),
               ("vul", "⚠️ Vulnerabilidades conhecidas (nmap vuln, barulhento)"),
+              ("cal", "⚔ Ações indexadas do aparelho (hping3, flood, etc.)"),
+              ("exp", "💾 Exportar dados (JSON/CSV)"), ("snap", "📷 Instantâneo desta rede"),
               ("cmd", "✏️ Comando livre…"), ("sal", "💾 Salvar log")]
         self.app.push_screen(Menu(f"Ações · {self.d['ip']}", op), self.executar)
 
@@ -367,12 +447,21 @@ class TelaAparelho(ComLog):
             self.rodar(["sh", "-c", f"dig +short -x {ip} @{self.n['gw']}; nbtscan -v {ip}; getent hosts {ip}"], 30)
         elif k == "nav":
             L.abrir_windows(f"http://{ip}/")
-            self.notify("Abri no navegador do Windows")
+            self.notify("Abri no navegador")
         elif k == "vul":
             def ok(sim):
                 if sim:
-                    self.rodar(["nmap", "-sT", "-sV", "--script", "vuln", "-Pn", "-n", ip], 1500)
+                    self.vuln(["nmap", *L.BASE_SCAN, "-sV", "--script", "vuln", "-Pn", "-n", ip])
             self.app.push_screen(SimNao("Isso manda muitos testes pro aparelho. Confirma?"), ok)
+        elif k == "cal":
+            itens = acoes.do_aparelho()
+            if self.d["portas"]:
+                itens += [a for a in acoes.ACOES if a["id"] not in ("banner", "sv", "scr")]
+            self.catalogo(itens, self.d["portas"][0]["porta"] if self.d["portas"] else None)
+        elif k == "exp":
+            self.exportar()
+        elif k == "snap":
+            self.notify(f"Instantâneo: {L.instantaneo([self.d])}")
         elif k == "cmd":
             self.action_livre()
         elif k == "sal":
@@ -391,7 +480,12 @@ class TelaAparelho(ComLog):
             note(self.app, log, f"🧭 TTL {t} → provável {so}", "bold green")
         else:
             note(self.app, log, "🧭 Não respondeu ping (firewall?), sem palpite pelo TTL", "yellow")
-        stream(self.app, log, ["nmap", "-sT", "-sV", "-Pn", "-n", "--top-ports", "100", ip], 400)
+        stream(self.app, log, ["nmap", *L.BASE_SCAN, "-sV", "-Pn", "-n", "--top-ports", "100", ip], 400)
+        if L.NATIVO:
+            out2 = stream(self.app, log, ["nmap", "-O", "--osscan-guess", "-Pn", "-n", "--top-ports", "20", ip], 400)
+            m = re.search(r"OS details: (.+)", out2)
+            if m:
+                note(self.app, log, f"🧭 OS details: {m.group(1)}", "bold green")
 
 # ------------------------------------------------------------------ principal
 
@@ -400,6 +494,10 @@ class TelaRede(Screen):
     BINDINGS = [Binding("ctrl+t", "acoes", "Ações", priority=True),
                 Binding("r", "varrer", "Re-varrer"),
                 Binding("a", "todos", "Portas de todos"),
+                Binding("f", "filtrar", "Filtrar"),
+                Binding("o", "ordem", "Ordenar"),
+                Binding("m", "marcar", "Marcar"),
+                Binding("e", "escopo", "Escopo"),
                 Binding("i", "info", "Atualizar info"),
                 Binding("q", "app.quit", "Sair")]
 
@@ -407,6 +505,8 @@ class TelaRede(Screen):
         super().__init__()
         self.n = n
         self.devs = []
+        self.filtro = ""
+        self.modo = "risco"
 
     def compose(self):
         yield Static(L.painel_rede(self.n), id="topo")
@@ -416,7 +516,7 @@ class TelaRede(Screen):
 
     def on_mount(self):
         tb = self.query_one("#lista", DataTable)
-        tb.add_columns("IP", "MAC", "Fabricante", "Tipo", "Nome", "Portas abertas")
+        tb.add_columns("IP", "Risco", "MAC", "Fabricante", "Tipo", "Nome", "Portas abertas", "CVE")
         tb.focus()
         self.action_varrer()
 
@@ -424,23 +524,38 @@ class TelaRede(Screen):
         """Troca o texto da linha de status."""
         self.query_one("#status", Static).update(msg)
 
+    def visiveis(self):
+        """Lista aplicando filtro e ordem escolhidos."""
+        ds = L.filtrar(self.devs, self.filtro)
+        return L.ordenar(ds, self.modo)
+
     def encher(self):
         """Redesenha a tabela com os dados atuais."""
         tb = self.query_one("#lista", DataTable)
         linha = tb.cursor_row
         tb.clear()
-        for d in self.devs:
+        for d in self.visiveis():
             ip = Text(d["ip"])
             if d.get("eu"):
                 ip.append(" (você)", style="cyan")
             elif d["ip"] == self.n["gw"]:
                 ip.append(" (gateway)", style="yellow")
+            if d.get("excluido"):
+                ip.append(" (fora do escopo)", style="dim")
+            if d.get("marcado"):
+                ip = Text("★ ") + ip
             portas = "—" if d["portas"] is None else (
                 ", ".join(str(p["porta"]) for p in d["portas"][:10]) or "nenhuma")
-            tb.add_row(ip, d["mac"], d["vendor"][:32], d.get("tipo", ""), d["nome"][:28], portas, key=d["ip"])
+            r = acoes.avaliar_portas(d["portas"] or [])
+            tb.add_row(ip, Text(acoes.RISCO_NOME[r], style=acoes.RISCO_COR[r]),
+                       d["mac"], d["vendor"][:32], d.get("tipo", ""), d["nome"][:28], portas,
+                       str(len(d.get("vulns") or [])) if d.get("vulns") else "", key=d["ip"])
         if linha and linha < len(self.devs):
             tb.move_cursor(row=linha)
-        self.status(f" {len(self.devs)} aparelhos · ↑↓ navega · Enter abre · Ctrl+T ações · a portas de todos")
+        extra = f" · filtro {self.filtro!r}" if self.filtro else ""
+        self.status(f" {len(self.visiveis())}/{len(self.devs)} aparelhos · ordem {self.modo}{extra} · "
+                    f"↑↓ navega · Enter abre · Ctrl+T ações · a portas de todos · f filtrar · o ordenar · "
+                    f"m marcar · e escopo")
 
     @work(thread=True, exclusive=True, group="rede")
     def action_varrer(self):
@@ -465,13 +580,62 @@ class TelaRede(Screen):
     def atual(self):
         """Aparelho selecionado na tabela, ou None."""
         tb = self.query_one("#lista", DataTable)
-        if not self.devs or tb.cursor_row is None:
+        vis = self.visiveis()
+        if not vis or tb.cursor_row is None or tb.cursor_row >= len(vis):
             return None
-        return self.devs[tb.cursor_row]
+        return vis[tb.cursor_row]
+
+    def action_filtrar(self):
+        def ok(txt):
+            self.filtro = (txt or "").strip().lower()
+            self.encher()
+        self.app.push_screen(Pergunta("Filtro (ip, fabricante, nome, serviço; vazio limpa)"), ok)
+
+    def action_ordem(self):
+        self.modo = {"risco": "ip", "ip": "portas", "portas": "risco"}[self.modo]
+        self.encher()
+
+    def action_marcar(self):
+        d = self.atual()
+        if d:
+            d["marcado"] = not d.get("marcado")
+            self.encher()
+
+    def action_escopo(self):
+        """Mostra redes autorizadas e exclusões (leitura; edição no arquivo)."""
+        h, _, _ = L.home_dir()
+        try:
+            linhas = [l.strip() for l in open(os.path.join(h, ".lanscan-redes")) if l.strip()]
+        except OSError:
+            linhas = []
+        ex = L.excluidos()
+        msg = ("REDES AUTORIZADAS:\n" + ("\n".join(linhas) or "(nenhuma)") +
+               "\n\nEXCLUSÕES:" + ("\n".join(ex) or " (nenhuma)") +
+               f"\n\nFora do escopo agora: {len([d for d in self.devs if d.get('excluido')])} aparelho(s)" +
+               f"\n\nEdita em {h}/.lanscan-excluir (um CIDR por linha).")
+        self.notify(msg, timeout=15)
+
+    def devs_para_exportar(self):
+        return self.devs
+
+    def exportar(self):
+        self.app.push_screen(Menu("Exportar", [("json", "JSON (dados completos)"), ("csv", "CSV (planilha)")]),
+                             lambda f: self._exp(f))
+
+    @work(thread=True)
+    def _exp(self, fmt):
+        self.notify(f"Exportado: {L.exportar(self.devs_para_exportar(), fmt)}", timeout=8)
+
+    @work(thread=True)
+    def _snap(self):
+        self.notify(f"Instantâneo: {L.instantaneo(self.devs)}", timeout=8)
+
+    @work(thread=True)
+    def _cmp(self):
+        self.notify("\n".join(Text.from_markup(l).plain for l in L.comparar(self.devs)), timeout=20)
 
     def on_data_table_row_selected(self, ev):
-        d = next(x for x in self.devs if x["ip"] == ev.row_key.value)
-        self.app.push_screen(TelaAparelho(d, self.n))
+        self.app.push_screen(TelaAparelho(next(x for x in self.devs if x["ip"] == ev.row_key.value), self.n))
 
     def action_acoes(self):
         """Ctrl+T: abre o menu de ações."""
@@ -480,6 +644,8 @@ class TelaRede(Screen):
               ("todos", "🔎 Portas (top 100) de TODOS os aparelhos"),
               ("varrer", "🔄 Varrer a rede de novo"),
               ("info", "🛰️ Atualizar info da rede"),
+              ("exp", "💾 Exportar dados (JSON/CSV)"),
+              ("snap", "📷 Instantâneo da rede"), ("cmp", "↔️ Comparar com instantâneo"),
               ("sal", "💾 Salvar relatório da rede"),
               ("sair", "🚪 Sair")]
         self.app.push_screen(Menu("Ações · rede", op), self.executar)
@@ -494,6 +660,12 @@ class TelaRede(Screen):
             self.action_varrer()
         elif k == "info":
             self.action_info()
+        elif k == "exp":
+            self.exportar()
+        elif k == "snap":
+            self._snap()
+        elif k == "cmp":
+            self._cmp()
         elif k == "sal":
             self.salvar()
         elif k == "sair":
@@ -535,10 +707,14 @@ class Lanscan(App):
 def main():
     """Entrada do programa: argumentos, checagem de root, autorização da rede e abertura da tela."""
     a = sys.argv[1:]
+    if "--dry-run" in a:
+        L.SECO = True
+        a.remove("--dry-run")
     if a and a[0] in ("-h", "--help"):
         print(__doc__)
         print("  lanscan            tela navegável\n  lanscan <IP>       abre direto o aparelho\n"
-              "  lanscan -i         só as informações da rede\n  lanscan --simples  versão antiga (menus numerados)")
+              "  lanscan -i         só as informações da rede\n  lanscan --simples  versão antiga (menus numerados)\n"
+              "  --dry-run          mostra os comandos sem executar")
         return
     if a and a[0] == "--simples":
         sys.argv = [sys.argv[0]] + a[1:]

@@ -2,6 +2,10 @@
 
 Gerada a partir dos comentários do próprio código.
 
+## `acoes.py`
+
+O catálogo de ações indexadas (id, rótulo, risco, serviços, pacotes, nota, comando) e as funções `do_servico()`, `do_aparelho()`, `risco_de()` e `avaliar_portas()`. O comando recebe `(ip, porta, ctx)` nas ações de serviço e `(ip, ctx)` nas de aparelho.
+
 ## `lanscan.py`
 
 | Função | O que faz |
@@ -98,6 +102,7 @@ Uma porta: ações do serviço que está nela.
 | `opcoes()` | Ações que fazem sentido para esta porta (as de site só aparecem em porta web). |
 | `action_acoes()` | Ctrl+T: abre o menu de ações. |
 | `executar(k)` | Recebe a chave escolhida no menu e faz a ação. |
+| `catalogo(itens, porta)` | Abre o catálogo de ações indexadas com cor de risco. |
 
 ### TelaAparelho
 
@@ -110,6 +115,7 @@ Um aparelho: suas portas abertas e o log dos comandos.
 | `action_acoes()` | Ctrl+T: abre o menu de ações. |
 | `executar(k)` | Recebe a chave escolhida no menu e faz a ação. |
 | `palpite()` | Palpite de sistema pelo TTL e pelos serviços. |
+| `catalogo(itens, porta)` | Catálogo de ações do aparelho (hping3, flood, etc.). |
 
 ### TelaRede
 
@@ -126,6 +132,8 @@ Tela inicial: painel da rede e lista de aparelhos.
 | `action_acoes()` | Ctrl+T: abre o menu de ações. |
 | `executar(k)` | Recebe a chave escolhida no menu e faz a ação. |
 | `salvar()` | Grava o conteúdo da tela em ~/lanscan/, com o dono certo (não root). |
+| `visiveis()` | Lista aplicando filtro e ordem escolhidos. |
+| `action_filtrar()` / `_ordem()` / `_marcar()` / `_escopo()` | Teclas f/o/m/e. |
 
 ### Lanscan
 

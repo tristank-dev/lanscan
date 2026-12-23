@@ -61,9 +61,25 @@ Dentro do WSL, o Linux vê um DNS intermediário e uma placa virtual. Os dados r
 ### Threads
 Rede é espera. As consultas rodam em paralelo com `ThreadPoolExecutor`. Na tela, `@work(thread=True)` evita que ela congele, e `call_from_thread` leva o resultado de volta com segurança.
 
-## Ações barulhentas
+## Ações barulhentas e o catálogo de risco
 
-Pedem confirmação, porque enviam muitas requisições e aparecem nos registros do alvo: **nikto** e **nmap `--script vuln`**. Podem travar aparelho frágil, como câmera ou impressora antiga.
+Toda ação tem um risco:
+
+| Risco | Cor | Comportamento |
+|---|---|---|
+| 1 — passivo | 🟢 | só lê e sai (banner, cabeçalhos, certificado, `nmap -sV`): roda direto. |
+| 2 — ativo | 🟡 | autentica, tenta credencial, pede uma requisição especial: pede confirmação. |
+| 3 — barulhento | 🔴 | muitos pacotes, aparece nos registros e pode travar aparelho frágil (flood, `nikto`, `hydra`, `nmap --script vuln`): exige confirmação explícita. |
+
+O catálogo fica em `acoes.py`, separado do motor. Cada item diz o serviço a que serve, o risco, os pacotes que precisa e o comando. Ao acrescentar uma ferramenta, o programa avisa se ela falta antes de rodar.
+
+O contexto da ação leva o caminho de `listas/` (amostras de usuário, senha e combos para o `hydra`). Para uso sério, troque por listas maiores.
+
+## `--dry-run` e escopo
+
+`--dry-run` liga a constante `SECO`: o comando continua aparecendo no log, mas `run()` devolve um marcador e nada é executado. Serve para estudar e para testar o catálogo numa rede alheia.
+
+`~/.lanscan-excluir` (um CIDR por linha) marca aparelhos como fora de escopo: aparecem esmaecidos e ficam fora das varreduras em lote.
 
 ## Ideias para contribuir
 
