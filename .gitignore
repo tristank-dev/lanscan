@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+# relatorios de rede real nunca vao para o repositorio
+*-rede.txt
+lanscan/
+.lanscan-redes
